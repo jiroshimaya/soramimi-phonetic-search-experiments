@@ -10,6 +10,7 @@ import argparse
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
@@ -18,6 +19,7 @@ import json
 import os
 from pathlib import Path
 import time
+from typing import Mapping
 
 ELIGIBLE = {
     "gpt-5.6-sol": "premium",
@@ -30,6 +32,18 @@ PROMPTS = ("simple", "detailed", "step_by_step")
 EFFORT_CAPS = {"none": 1000, "medium": 24_000}
 VARIANTS = ("v1", "v2", "v3", "v4", "v5")
 MAX_ATTEMPTS = 3
+
+
+@dataclass(frozen=True)
+class RunPolicy:
+    """Expected model groups and effort limits, independent of verified usage."""
+
+    model_groups: Mapping[str, str]
+    effort_caps: Mapping[str, int]
+    retry_first: bool = False
+
+
+DEFAULT_POLICY = RunPolicy(ELIGIBLE, EFFORT_CAPS)
 
 
 class OutputValidationError(ValueError):
@@ -93,8 +107,10 @@ def exclusive_lock(path):
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
-def job_definitions(manifest):
+def job_definitions(manifest, *, policy=DEFAULT_POLICY):
     if manifest.get("schema_version", 1) == 1:
+        if "medium" not in policy.effort_caps:
+            raise ValueError("Legacy manifests require medium reasoning")
         return {
             model: {
                 "job_id": model,
@@ -103,18 +119,20 @@ def job_definitions(manifest):
                 "prompt_template": "step_by_step",
                 "prompt_variant": "v1",
             }
-            for model in ELIGIBLE
+            for model in policy.model_groups
         }
     if manifest.get("schema_version") != 2:
         raise ValueError("Unsupported evaluation manifest version")
     jobs = manifest["jobs"]
-    expected = set(product(ELIGIBLE, EFFORT_CAPS, PROMPTS, VARIANTS))
+    expected = set(product(policy.model_groups, policy.effort_caps, PROMPTS, VARIANTS))
     observed = {
         (j["model"], j["reasoning_effort"], j["prompt_template"], j["prompt_variant"])
         for j in jobs
     }
     if observed != expected or len(jobs) != len(expected):
-        raise ValueError("Expected the complete 90-job primary comparison")
+        raise ValueError(
+            f"Expected the complete {len(expected)}-job primary comparison"
+        )
     indexed = {job["job_id"]: job for job in jobs}
     if len(indexed) != len(jobs):
         raise ValueError("Duplicate comparison job identifier")
@@ -141,7 +159,7 @@ def request_job_id(manifest, request):
     )
 
 
-def validate_manifest(manifest):
+def validate_manifest(manifest, *, policy=DEFAULT_POLICY):
     if manifest["dataset"]["commit"] != PIN or len(manifest["queries"]) != 150:
         raise ValueError("Expected pinned full 150-query manifest")
     if manifest["dataset"]["sha256"] != sha256(manifest["queries"]):
@@ -152,7 +170,7 @@ def validate_manifest(manifest):
         if query["sha256"] != sha256({k: v for k, v in query.items() if k != "sha256"}):
             raise ValueError("Query hash mismatch")
     seen = set()
-    jobs = job_definitions(manifest)
+    jobs = job_definitions(manifest, policy=policy)
     expected_messages = {}
     if manifest.get("schema_version", 1) == 2:
         from prompt_variations import PROMPT_VARIATIONS
@@ -187,7 +205,7 @@ def validate_manifest(manifest):
         body = request["body"]
         if request["body_sha256"] != sha256(body):
             raise ValueError("Request hash mismatch")
-        if body["model"] not in ELIGIBLE:
+        if body["model"] not in policy.model_groups:
             if manifest.get("schema_version", 1) == 2:
                 raise ValueError("Ineligible model in executable primary comparison")
             continue
@@ -225,7 +243,8 @@ def validate_manifest(manifest):
             raise ValueError("Unexpected request parameters")
         if (
             body["reasoning_effort"] != job["reasoning_effort"]
-            or body["max_completion_tokens"] != EFFORT_CAPS[job["reasoning_effort"]]
+            or body["max_completion_tokens"]
+            != policy.effort_caps[job["reasoning_effort"]]
         ):
             raise ValueError(
                 "Reasoning effort or output cap differs from comparison job"
@@ -243,7 +262,7 @@ def validate_manifest(manifest):
         raise ValueError("Duplicate request identifiers")
 
 
-def validate_baseline(baseline, now):
+def validate_baseline(baseline, now, *, policy=DEFAULT_POLICY):
     verified = datetime.fromisoformat(baseline["verified_at"].replace("Z", "+00:00"))
     if verified.tzinfo is None or not 0 <= (now - verified).total_seconds() <= 900:
         raise ValueError(
@@ -260,10 +279,8 @@ def validate_baseline(baseline, now):
         or baseline.get("sharing_enabled") is not True
     ):
         raise ValueError("Verified organization and enabled sharing are required")
-    if set(baseline["eligible_models"]) != set(ELIGIBLE):
-        raise ValueError(
-            "Free eligibility must match the three approved GPT-5.6 models"
-        )
+    if set(baseline["eligible_models"]) != set(policy.model_groups):
+        raise ValueError("Free eligibility must match the configured models")
     if set(baseline["groups"]) != set(CAPS):
         raise ValueError("Both free token groups are required")
     for group, cap in CAPS.items():
@@ -358,13 +375,13 @@ def parsed_result(raw, query):
     return [query["candidate_words"][i] for i in indices], actual
 
 
-def export_complete(manifest, state, output_dir):
+def export_complete(manifest, state, output_dir, *, policy=DEFAULT_POLICY):
     from soramimi_phonetic_search_dataset.evaluate import calculate_recall
 
-    jobs = job_definitions(manifest)
+    jobs = job_definitions(manifest, policy=policy)
     grouped = {key: [] for key in jobs}
     for request in manifest["requests"]:
-        if request["body"]["model"] in ELIGIBLE:
+        if request["body"]["model"] in policy.model_groups:
             grouped[request_job_id(manifest, request)].append(request)
     for key, job in jobs.items():
         model = job["model"]
@@ -406,7 +423,9 @@ def export_complete(manifest, state, output_dir):
                     "prompt_sha256": job.get("prompt_sha256"),
                     "rerank_input_size": 100,
                     "rerank_backend": "openai_sync",
-                    "max_completion_tokens": EFFORT_CAPS[job["reasoning_effort"]],
+                    "max_completion_tokens": policy.effort_caps[
+                        job["reasoning_effort"]
+                    ],
                     "max_attempts": MAX_ATTEMPTS,
                     "returned_models": sorted(
                         {r.get("returned_model", model) for r in records}
@@ -466,6 +485,8 @@ def run(
     max_requests=None,
     models=None,
     concurrency=1,
+    *,
+    policy=DEFAULT_POLICY,
 ):
     if type(concurrency) is not int or not 1 <= concurrency <= 16:
         raise ValueError("Concurrency must be an integer between 1 and 16")
@@ -474,11 +495,12 @@ def run(
     ):
         raise ValueError("Maximum requests must be a positive integer")
     checkpoint = Path(checkpoint)
-    selected = set(ELIGIBLE if models is None else models)
-    if not selected or not selected.issubset(ELIGIBLE):
+    model_groups = policy.model_groups
+    selected = set(model_groups if models is None else models)
+    if not selected or not selected.issubset(model_groups):
         raise ValueError("Select only approved eligible models")
-    validate_manifest(manifest)
-    validate_baseline(baseline, utc_now())
+    validate_manifest(manifest, policy=policy)
+    validate_baseline(baseline, utc_now(), policy=policy)
     verified = datetime.fromisoformat(baseline["verified_at"].replace("Z", "+00:00"))
     with exclusive_lock(checkpoint.with_suffix(".lock")):
         state = json.loads(checkpoint.read_text()) if checkpoint.exists() else None
@@ -491,13 +513,14 @@ def run(
             if request["body"]["model"] in selected
             and request["request_id"] not in state["requests"]
         ]
-        remaining.extend(
+        retries = [
             request
             for request in manifest["requests"]
             if request["body"]["model"] in selected
             and request["request_id"] in state["requests"]
             and retryable(state["requests"][request["request_id"]])
-        )
+        ]
+        remaining = retries + remaining if policy.retry_first else remaining + retries
         inflight = {}
         sent = 0
         status = "complete_eligible_models"
@@ -631,7 +654,7 @@ def run(
                     admitted = False
                     for index, request in enumerate(remaining):
                         model = request["body"]["model"]
-                        group = ELIGIBLE[model]
+                        group = model_groups[model]
                         body = {**request["body"], "service_tier": "default"}
                         reservation = (
                             len(canonical(body)) + 1024 + body["max_completion_tokens"]
@@ -734,7 +757,7 @@ def run(
         waiting = set()
         for request in remaining:
             body = {**request["body"], "service_tier": "default"}
-            group = ELIGIBLE[body["model"]]
+            group = model_groups[body["model"]]
             reservation = len(canonical(body)) + 1024 + body["max_completion_tokens"]
             if day["accounted_usage"][group] + reservation > CAPS[group]:
                 waiting.add(group)
@@ -744,7 +767,7 @@ def run(
                 for r in state["requests"].values()
             ):
                 status = "needs_review_selected_models"
-            elif selected != set(ELIGIBLE):
+            elif selected != set(model_groups):
                 status = "complete_selected_models"
         state["status"] = status
         state["waiting_groups"] = sorted(waiting)
@@ -753,11 +776,11 @@ def run(
             for value in manifest.get("unavailable_models", [])
         }
         state["excluded_models"] = sorted(
-            ({r["body"]["model"] for r in manifest["requests"]} - set(ELIGIBLE))
+            ({r["body"]["model"] for r in manifest["requests"]} - set(model_groups))
             | unavailable
         )
         atomic_json(checkpoint, state)
-        export_complete(manifest, state, output_dir)
+        export_complete(manifest, state, output_dir, policy=policy)
         return {
             "status": status,
             "sent": sent,
@@ -769,7 +792,7 @@ def run(
         }
 
 
-def main():
+def main(*, policy=DEFAULT_POLICY):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--baseline", type=Path, required=True)
@@ -777,7 +800,7 @@ def main():
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--max-requests", type=int)
     parser.add_argument("--concurrency", type=int, choices=range(1, 17), default=1)
-    parser.add_argument("--models", choices=list(ELIGIBLE), nargs="+")
+    parser.add_argument("--models", choices=list(policy.model_groups), nargs="+")
     args = parser.parse_args()
     if args.max_requests is not None and args.max_requests <= 0:
         parser.error("--max-requests must be positive")
@@ -802,6 +825,7 @@ def main():
                 args.max_requests,
                 args.models,
                 args.concurrency,
+                policy=policy,
             )
         )
     )

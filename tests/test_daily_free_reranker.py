@@ -396,6 +396,55 @@ def test_runner_validates_full_paper_matrix(paper_manifest):
     runner.validate_manifest(paper_manifest)
 
 
+def test_single_model_policy_validates_and_resumes_its_own_manifest(
+    paper_manifest, baseline, tmp_path
+):
+    model = "gpt-5.6-sol"
+    policy = runner.RunPolicy({model: "premium"}, {"medium": 24_000}, retry_first=True)
+    jobs = [
+        job
+        for job in paper_manifest["jobs"]
+        if job["model"] == model and job["reasoning_effort"] == "medium"
+    ]
+    job_ids = {job["job_id"] for job in jobs}
+    plan = {
+        **paper_manifest,
+        "jobs": jobs,
+        "requests": [r for r in paper_manifest["requests"] if r["job_id"] in job_ids],
+    }
+    checkpoint = tmp_path / "state.json"
+    calls = []
+
+    def create(**body):
+        calls.append(body)
+        raw = response(model)
+        if len(calls) == 1:
+            raw["choices"][0]["message"]["content"] = "{}"
+        return SimpleNamespace(model_dump=lambda **kwargs: raw)
+
+    with pytest.raises(ValueError, match="Free eligibility"):
+        runner.run(
+            plan,
+            baseline,
+            checkpoint,
+            tmp_path / "results",
+            client(create),
+            max_requests=1,
+            policy=policy,
+        )
+    assert calls == []
+    baseline["eligible_models"] = [model]
+    args = plan, baseline, checkpoint, tmp_path / "results", client(create)
+    runner.run(*args, max_requests=1, policy=policy)
+    baseline["groups"]["premium"]["used"] = 120
+    runner.run(*args, max_requests=1, policy=policy)
+    assert calls == [{**plan["requests"][0]["body"], "service_tier": "default"}] * 2
+    record = json.loads(checkpoint.read_text())["requests"][
+        plan["requests"][0]["request_id"]
+    ]
+    assert (record["status"], record["attempt"]) == ("completed", 2)
+
+
 @pytest.mark.parametrize(
     "change", ["missing_job", "effort", "cap", "model", "index", "id"]
 )

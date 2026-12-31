@@ -20,7 +20,7 @@ def pair(manifest, monkeypatch):
         row for row in plan["requests"] if row["body"]["model"] in runner.ELIGIBLE
     ][:2]
     # These scheduler cases intentionally use only two requests from a valid plan.
-    monkeypatch.setattr(runner, "validate_manifest", lambda candidate: None)
+    monkeypatch.setattr(runner, "validate_manifest", lambda candidate, **kwargs: None)
     return plan
 
 
